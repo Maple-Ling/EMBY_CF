@@ -40,6 +40,19 @@ const CORS_JSON = { 'Content-Type': 'application/json; charset=utf-8', 'Access-C
 
 let dbReady = false;
 
+// 内存缓存与攒批：避免每个请求都查 D1 / 重复拼 HTML
+let cachedFrontHtml = null;
+let cachedAdminHtml = null;
+const routeCache = new Map();
+const ROUTE_TTL = 30000;
+const traceCache = { ts: 0, colo: '', ip: '' };
+const TRACE_TTL = 60000;
+const statsBatch = { playing: 0, playbackInfo: 0, lastFlush: Date.now() };
+const pbLogBatch = new Map(); // prefix -> { count, lastPlay, visitors: [[ip, country, ua], ...] }
+let pbLogLastFlush = Date.now();
+const PB_LOG_FLUSH_MS = 60000;
+const PB_VISITOR_CAP = 50;
+
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), { status, headers: CORS_JSON });
 }
@@ -148,12 +161,9 @@ async function initDatabase(env) {
   try {
     const { results } = await env.DB.prepare('SELECT COUNT(*) as count FROM optimized_domains').all();
     if (results[0].count === 0) {
-      const stmt = env.DB.prepare('INSERT INTO optimized_domains (domain, name, is_builtin) VALUES (?, ?, 1)');
-      for (const d of DEFAULT_OPTIMIZED_DOMAINS) {
-        try {
-          await stmt.bind(d.domain, d.name).run();
-        } catch (e) {}
-      }
+      await env.DB.batch(DEFAULT_OPTIMIZED_DOMAINS.map((d) =>
+        env.DB.prepare('INSERT OR IGNORE INTO optimized_domains (domain, name, is_builtin) VALUES (?, ?, 1)').bind(d.domain, d.name)
+      ));
     }
   } catch (e) {}
   
@@ -306,14 +316,20 @@ async function getEdgeInfo(request) {
   const cf = request.cf || {};
   let traceIp = '';
   let traceColo = cf.colo || '未知';
-  try {
-    const tr = await fetch('https://1.1.1.1/cdn-cgi/trace', { headers: { 'User-Agent': 'CF-Worker-Trace' } });
-    const text = await tr.text();
-    const coloM = text.match(/colo=([A-Z0-9]+)/);
-    const ipM = text.match(/ip=([^\n]+)/);
-    if (coloM) traceColo = coloM[1];
-    if (ipM) traceIp = ipM[1].trim();
-  } catch (_) {}
+  if (Date.now() - traceCache.ts < TRACE_TTL) {
+    traceIp = traceCache.ip;
+    traceColo = traceCache.colo || traceColo;
+  } else {
+    try {
+      const tr = await fetch('https://1.1.1.1/cdn-cgi/trace', { headers: { 'User-Agent': 'CF-Worker-Trace' } });
+      const text = await tr.text();
+      const coloM = text.match(/colo=([A-Z0-9]+)/);
+      const ipM = text.match(/ip=([^\n]+)/);
+      if (coloM) traceColo = coloM[1];
+      if (ipM) traceIp = ipM[1].trim();
+      traceCache.ts = Date.now(); traceCache.colo = traceColo; traceCache.ip = traceIp;
+    } catch (_) {}
+  }
   return {
     clientIp: request.headers.get('cf-connecting-ip') || '未知',
     entryColo: cf.colo || '未知',
@@ -342,20 +358,11 @@ async function speedtestUrl(urlStr, timeoutMs = 5000) {
 
 async function speedtestOptimizedFromEdge(env) {
   const domains = await getOptimizedDomains(env);
-  const results = [];
-  for (const item of domains) {
+  const results = await Promise.all(domains.map(async (item) => {
     const host = item.domain;
     const ms = await speedtestUrl(`https://${host}/cdn-cgi/trace`, 4000);
-    results.push({
-      id: item.id,
-      domain: item.domain,
-      name: item.name,
-      host,
-      latency: ms,
-      status: latencyStatus(ms),
-      isBuiltin: item.isBuiltin,
-    });
-  }
+    return { id: item.id, domain: item.domain, name: item.name, host, latency: ms, status: latencyStatus(ms), isBuiltin: item.isBuiltin };
+  }));
   results.sort((a, b) => {
     if (a.latency < 0 && b.latency < 0) return 0;
     if (a.latency < 0) return 1;
@@ -368,13 +375,41 @@ async function speedtestOptimizedFromEdge(env) {
 
 async function recordStats(env, type) {
   if (!env.DB || !CONFIG.enableStats) return;
+  // 内存攒批：满 60s 才落库一次，避免每次播放心跳都写 D1
+  if (type === 'playing') statsBatch.playing++; else statsBatch.playbackInfo++;
+  if (Date.now() - statsBatch.lastFlush < 60000) return;
+  statsBatch.lastFlush = Date.now();
+  const nPlay = statsBatch.playing, nPb = statsBatch.playbackInfo;
+  statsBatch.playing = 0; statsBatch.playbackInfo = 0;
   const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
-  const q = type === 'playing'
-    ? `INSERT INTO auto_emby_daily_stats (date, playing_count, playback_info_count) VALUES (?, 1, 0)
-       ON CONFLICT(date) DO UPDATE SET playing_count = playing_count + 1`
-    : `INSERT INTO auto_emby_daily_stats (date, playing_count, playback_info_count) VALUES (?, 0, 1)
-       ON CONFLICT(date) DO UPDATE SET playback_info_count = playback_info_count + 1`;
-  await env.DB.prepare(q).bind(today).run();
+  await env.DB.prepare("INSERT INTO auto_emby_daily_stats (date, playing_count, playback_info_count) VALUES (?, ?, ?) ON CONFLICT(date) DO UPDATE SET playing_count = playing_count + excluded.playing_count, playback_info_count = playback_info_count + excluded.playback_info_count").bind(today, nPlay, nPb).run();
+}
+
+// 攒批：PlaybackInfo 的统计/明细不再每个请求写一次 D1
+function queuePlaybackLog(prefix, nowTime, ip, country, ua) {
+  let b = pbLogBatch.get(prefix);
+  if (!b) { b = { count: 0, lastPlay: nowTime, visitors: [] }; pbLogBatch.set(prefix, b); }
+  b.count++;
+  b.lastPlay = nowTime;
+  if (b.visitors.length < PB_VISITOR_CAP) b.visitors.push([ip, country, ua]);
+}
+
+async function flushPlaybackLogs(env) {
+  if (!env.DB || pbLogBatch.size === 0) return;
+  const entries = Array.from(pbLogBatch.entries());
+  pbLogBatch.clear();
+  const todayStr = new Date(Date.now() + 8 * 3600000).toISOString().split('T')[0];
+  const stmts = [];
+  for (const [prefix, b] of entries) {
+    stmts.push(env.DB.prepare(
+      `INSERT INTO request_stats (prefix, date, count) VALUES (?, ?, ?) ON CONFLICT(prefix, date) DO UPDATE SET count = count + excluded.count`
+    ).bind(prefix, todayStr, b.count));
+    stmts.push(env.DB.prepare(`UPDATE routes SET last_play = ? WHERE prefix = ?`).bind(b.lastPlay, prefix));
+    for (const [ip, country, ua] of b.visitors) {
+      stmts.push(env.DB.prepare(`INSERT INTO visitor_logs (prefix, ip, country, ua) VALUES (?, ?, ?, ?)`).bind(prefix, ip, country, ua));
+    }
+  }
+  await env.DB.batch(stmts);
 }
 
 async function handleStatsRequest(env) {
@@ -523,10 +558,16 @@ async function resolveProxyTarget(request, env, url) {
   const prefix = normalizePrefix(pathParts[0]);
   if (!prefix) return { error: new Response('Not Found', { status: 404 }) };
 
-  const route = await env.DB.prepare('SELECT * FROM routes WHERE prefix = ?').bind(prefix).first();
+  let route = null;
+  const _cachedRoute = routeCache.get(prefix);
+  if (_cachedRoute && Date.now() - _cachedRoute.ts < ROUTE_TTL) {
+    route = _cachedRoute.route;
+  } else {
+    route = await env.DB.prepare('SELECT * FROM routes WHERE prefix = ?').bind(prefix).first();
+    routeCache.set(prefix, { route, ts: Date.now() });
+  }
   if (!route) return { error: new Response('404: 节点不存在', { status: 404 }) };
 
-  const enableCache = route.cache_img !== 'off';
   const compatMode = route.compat_mode === 'on';
   const remainingSegments = pathParts.slice(1).join('/');
   const targetUrls = route.target.split(',').map(s => s.trim()).filter(Boolean);
@@ -548,27 +589,11 @@ async function resolveProxyTarget(request, env, url) {
     }
   }
 
-  return { upstreamUrls, enableCache, compatMode, matchedPrefix: route.prefix };
-}
-
-function normalizeAlias(a) {
-  return String(a || '').trim().toLowerCase().replace(/^\/+|\/+$/g, '');
+  return { upstreamUrls, compatMode, matchedPrefix: route.prefix };
 }
 
 async function proxyDirectUrl(request, env, ctx, upstreamUrls, opts = {}) {
-// 放在函数最开头，任何逻辑之前
-if (request.method === 'OPTIONS') {
-  return new Response(null, {
-    status: 204,
-    headers: {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': '*',
-    },
-  });
-}
-
-  const { enableCache = true, compatMode = false, matchedPrefix = null } = opts;
+  const { compatMode = false, matchedPrefix = null } = opts;
 
   if (!upstreamUrls.length) return new Response('404: Target empty', { status: 404 });
 
@@ -586,18 +611,17 @@ if (request.method === 'OPTIONS') {
   if (isPlaybackInfo) ctx.waitUntil(recordStats(env, 'playback_info'));
 
   if (matchedPrefix && env.DB && ctx?.waitUntil && isPlaybackInfo) {
-    const todayStr = new Date(Date.now() + 8 * 3600000).toISOString().split('T')[0];
     const nowTime = new Date(Date.now() + 8 * 3600000).toISOString().replace('T', ' ').split('.')[0];
-    const clientIp = request.headers.get('cf-connecting-ip') || 'Unknown';
-    const clientCountry = request.headers.get('cf-ipcountry') || 'Unknown';
-    const clientUa = request.headers.get('User-Agent') || 'Unknown';
-    try {
-      ctx.waitUntil(env.DB.batch([
-        env.DB.prepare(`INSERT INTO request_stats (prefix, date, count) VALUES (?, ?, 1) ON CONFLICT(prefix, date) DO UPDATE SET count = count + 1`).bind(matchedPrefix, todayStr),
-        env.DB.prepare(`UPDATE routes SET last_play = ? WHERE prefix = ?`).bind(nowTime, matchedPrefix),
-        env.DB.prepare(`INSERT INTO visitor_logs (prefix, ip, country, ua) VALUES (?, ?, ?, ?)`).bind(matchedPrefix, clientIp, clientCountry, clientUa),
-      ]));
-    } catch (_) {}
+    queuePlaybackLog(
+      matchedPrefix, nowTime,
+      request.headers.get('cf-connecting-ip') || 'Unknown',
+      request.headers.get('cf-ipcountry') || 'Unknown',
+      request.headers.get('User-Agent') || 'Unknown'
+    );
+    if (Date.now() - pbLogLastFlush >= PB_LOG_FLUSH_MS) {
+      pbLogLastFlush = Date.now();
+      ctx.waitUntil(flushPlaybackLogs(env).catch(() => {}));
+    }
   }
 
   const upgradeHeader = request.headers.get('Upgrade');
@@ -1628,7 +1652,7 @@ export default {
 
     if (env.DB) await initDatabase(env);
 
-    if (url.pathname === '/') return html(buildFrontendHtml());
+    if (url.pathname === '/') { if (!cachedFrontHtml) cachedFrontHtml = buildFrontendHtml(); return html(cachedFrontHtml); }
     if (url.pathname === '/favicon.ico') return new Response('', { headers: { 'Content-Type': 'image/x-icon' } });
     if (url.pathname.startsWith('/cdn-cgi/')) return new Response('Not Found', { status: 404 });
 
@@ -1682,7 +1706,8 @@ export default {
 
     if (url.pathname === '/admin' || url.pathname === '/admin/') {
       if (!isAdmin(request, env)) return html(buildLoginHtml());
-      return html(buildAdminHtml());
+      if (!cachedAdminHtml) cachedAdminHtml = buildAdminHtml();
+      return html(cachedAdminHtml);
     }
 
     if (url.pathname.startsWith('/admin/api/')) {
@@ -1703,7 +1728,7 @@ export default {
       try {
         const upstreamUrl = new URL(path);
         upstreamUrl.search = url.search;
-        return proxyDirectUrl(request, env, ctx, [upstreamUrl.toString()], { enableCache: true });
+        return proxyDirectUrl(request, env, ctx, [upstreamUrl.toString()]);
       } catch {
         return new Response('Invalid URL format', { status: 400 });
       }
@@ -1717,7 +1742,6 @@ export default {
     if (resolved.error) return resolved.error;
 
     return proxyDirectUrl(request, env, ctx, resolved.upstreamUrls, {
-      enableCache: resolved.enableCache,
       compatMode: resolved.compatMode,
       matchedPrefix: resolved.matchedPrefix,
     });
