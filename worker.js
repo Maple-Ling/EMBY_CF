@@ -347,9 +347,9 @@ async function speedtestUrl(urlStr, timeoutMs = 5000) {
     const u = new URL(urlStr.startsWith('http') ? urlStr : 'https://' + urlStr);
     const ctrl = new AbortController();
     const tid = setTimeout(() => ctrl.abort(), timeoutMs);
-    const res = await fetch(u.origin + '/', { method: 'HEAD', signal: ctrl.signal, redirect: 'manual' });
+    const res = await fetch(u.toString(), { method: 'GET', signal: ctrl.signal, redirect: 'manual' });
     clearTimeout(tid);
-    if (res.status === 502 || res.status === 503 || res.status === 504) return -1;
+    if (res.status >= 400) return -1;
     return Date.now() - start;
   } catch {
     return -1;
